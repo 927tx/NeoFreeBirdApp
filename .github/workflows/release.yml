@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       sdk_version:
-        description: "iOS SDK Version"
-        default: "26.5"
+        description: "Native iOS SDK version (auto uses the installed Xcode SDK)"
+        default: "auto"
         required: true
         type: string
       target_version:
@@ -44,8 +44,30 @@ jobs:
     runs-on: macos-latest
     outputs:
       cache-key: ${{ steps.ffmpeg-key.outputs.key }}
+      toolchain: ${{ steps.native-sdk.outputs.toolchain }}
 
     steps:
+      - name: Detect native Xcode and iOS SDK
+        id: native-sdk
+        env:
+          REQUESTED_SDK: ${{ inputs.sdk_version }}
+        run: |
+          set -euo pipefail
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          XCODE_ID="$(xcodebuild -version | tr '\n' ' ' | tr -s ' ' | sed 's/ $//; s/ /-/g')"
+          TOOLCHAIN="${XCODE_ID}-sdk${SDK_VER}-$(uname -m)"
+          if [[ "$REQUESTED_SDK" != auto && "$REQUESTED_SDK" != "$SDK_VER" ]]; then
+            echo "::error::Requested SDK $REQUESTED_SDK does not match native SDK $SDK_VER. Use auto or a matching Xcode."
+            exit 1
+          fi
+          echo "sdk_version=$SDK_VER" >> "$GITHUB_OUTPUT"
+          echo "sdk_path=$SDK_PATH" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$TOOLCHAIN" >> "$GITHUB_OUTPUT"
+          xcodebuild -version
+          xcrun clang --version
+          echo "Using native iOS SDK $SDK_VER at $SDK_PATH"
+
       - name: Checkout Main
         uses: actions/checkout@v6
         with:
@@ -56,7 +78,7 @@ jobs:
       - name: Compute ffmpeg Cache Key
         id: ffmpeg-key
         run: |
-          echo "key=ffmpeg-stack-sdk$(xcrun --sdk iphoneos --show-sdk-version)-$(git -C main rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
+          echo "key=ffmpeg-stack-native-v1-${{ steps.native-sdk.outputs.toolchain }}-$(git -C main rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: ffmpeg Stack Caching
         id: cache
@@ -93,6 +115,27 @@ jobs:
             ipa: true
 
     steps:
+      - name: Detect native Xcode and iOS SDK
+        id: native-sdk
+        env:
+          REQUESTED_SDK: ${{ inputs.sdk_version }}
+        run: |
+          set -euo pipefail
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          XCODE_ID="$(xcodebuild -version | tr '\n' ' ' | tr -s ' ' | sed 's/ $//; s/ /-/g')"
+          TOOLCHAIN="${XCODE_ID}-sdk${SDK_VER}-$(uname -m)"
+          if [[ "$REQUESTED_SDK" != auto && "$REQUESTED_SDK" != "$SDK_VER" ]]; then
+            echo "::error::Requested SDK $REQUESTED_SDK does not match native SDK $SDK_VER. Use auto or a matching Xcode."
+            exit 1
+          fi
+          echo "sdk_version=$SDK_VER" >> "$GITHUB_OUTPUT"
+          echo "sdk_path=$SDK_PATH" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$TOOLCHAIN" >> "$GITHUB_OUTPUT"
+          xcodebuild -version
+          xcrun clang --version
+          echo "Using native iOS SDK $SDK_VER at $SDK_PATH"
+
       - name: Checkout Main
         uses: actions/checkout@v6
         with:
@@ -119,33 +162,49 @@ jobs:
         if: matrix.ipa
         run: pip install https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
 
-      - name: Cache iOS 26.5 SDK
-        id: sdk-26
-        uses: actions/cache@v6
-        with:
-          path: theos/sdks/iPhoneOS26.5.sdk
-          key: iOS-26.5-SDK-v2
+      - name: Verify matching FFmpeg toolchain
+        env:
+          EXPECTED: ${{ needs.ffmpeg.outputs.toolchain }}
+          ACTUAL: ${{ steps.native-sdk.outputs.toolchain }}
+        run: |
+          if [[ "$EXPECTED" != "$ACTUAL" ]]; then
+            echo "::error::FFmpeg toolchain $EXPECTED differs from build toolchain $ACTUAL. Re-run all jobs."
+            exit 1
+          fi
+
+      - name: Use installed iOS SDK
+        env:
+          THEOS: ${{ github.workspace }}/theos
+          SDK_VER: ${{ steps.native-sdk.outputs.sdk_version }}
+          SDK_PATH: ${{ steps.native-sdk.outputs.sdk_path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          SDK_LINK="$THEOS/sdks/iPhoneOS${SDK_VER}.sdk"
+          if [[ -e "$SDK_LINK" || -L "$SDK_LINK" ]]; then
+            rm -rf "$SDK_LINK"
+          fi
+          ln -s "$SDK_PATH" "$SDK_LINK"
 
       - name: Cache iOS 16.5 SDK
+        if: steps.native-sdk.outputs.sdk_version != '16.5'
         id: sdk-16
-        uses: actions/cache@v6
+        uses: actions/cache@v5
         with:
           path: theos/sdks/iPhoneOS16.5.sdk
           key: iOS-16.5-SDK-v2
 
-      - name: Download missing iOS SDKs
-        if: steps.sdk-26.outputs.cache-hit != 'true' || steps.sdk-16.outputs.cache-hit != 'true'
+      - name: Download legacy iOS 16.5 SDK if needed
+        if: steps.sdk-16.outputs.cache-hit != 'true' && steps.native-sdk.outputs.sdk_version != '16.5'
         run: |
           git clone -n --depth=1 --filter=tree:0 https://github.com/xybp888/iOS-SDKs ios-sdks
           cd ios-sdks
-          git sparse-checkout set --no-cone iPhoneOS26.5.sdk iPhoneOS16.5.sdk
+          git sparse-checkout set --no-cone iPhoneOS16.5.sdk
           git checkout
-          mkdir -p "${THEOS}/sdks"
-          for version in 26.5 16.5; do
-            if [[ ! -d "${THEOS}/sdks/iPhoneOS${version}.sdk" ]]; then
-              mv "iPhoneOS${version}.sdk" "${THEOS}/sdks/"
-            fi
-          done
+          mkdir -p "$THEOS/sdks"
+          if [[ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]]; then
+            mv iPhoneOS16.5.sdk "$THEOS/sdks/"
+          fi
         env:
           THEOS: ${{ github.workspace }}/theos
 
@@ -179,7 +238,7 @@ jobs:
           IMAGE_URL: ${{ inputs.resource_pack_url }}
 
       - name: ffmpeg Stack Caching
-        uses: actions/cache@v6
+        uses: actions/cache@v5
         with:
           path: |
             ffmpeg-build
@@ -188,10 +247,13 @@ jobs:
 
       - name: Build Package
         run: |
-          cd ${{ github.workspace }}/main
-          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${{ inputs.sdk_version }}:${{ inputs.target_version }}/" Makefile
+          cd "$GITHUB_WORKSPACE/main"
+          [[ "$TARGET_IOS" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || exit 1
+          sed -i '' "s/^TARGET.*$/TARGET := iphone:clang:${SDK_VER}:${TARGET_IOS}/" Makefile
           ./build.sh --${{ matrix.deploy_format }}
         env:
+          SDK_VER: ${{ steps.native-sdk.outputs.sdk_version }}
+          TARGET_IOS: ${{ inputs.target_version }}
           THEOS: ${{ github.workspace }}/theos
           BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
 
