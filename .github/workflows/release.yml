@@ -118,6 +118,22 @@ jobs:
       - name: Install cyan
         if: matrix.ipa
         run: pip install https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+        
+      - name: Install Rust
+        if: matrix.ipa
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install scar
+        if: matrix.ipa
+        run: |
+          git clone --depth 1 --branch v0.5.4 https://github.com/theacrat/scar.git "$RUNNER_TEMP/scar"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/scar/Cargo.toml"
+          mkdir -p "$HOME/.local/bin"
+          cp "$RUNNER_TEMP/scar/target/release/scar" "$HOME/.local/bin/scar"
+          chmod +x "$HOME/.local/bin/scar"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "NFB_SCAR=$HOME/.local/bin/scar" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/scar" --help
 
       - name: Cache iOS 26.5 SDK
         id: sdk-26
